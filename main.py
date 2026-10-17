@@ -79,6 +79,8 @@ def init_db():
             note TEXT
         )
     ''')
+    if 'priority' not in {row[1] for row in c.execute('PRAGMA table_info(courses)')}:
+        c.execute("ALTER TABLE courses ADD COLUMN priority TEXT NOT NULL DEFAULT 'Normale'")
     conn.commit()
     migrate_resources_table(conn)
     return conn
@@ -420,14 +422,28 @@ class CourseManagerApp(tk.Tk):
     def __init__(self, conn):
         super().__init__()
         self.conn = conn
-        self.title('OrganiseTesCours | Version beta test 1ere update')
-        self.geometry('1100x650')
-        self.minsize(800, 480)
+        self.title('OrganiseTesCours — Votre espace de travail')
+        self.configure(background='#f4f6fb')
+        style = ttk.Style(self)
+        style.theme_use('clam')
+        style.configure('.', font=('DejaVu Sans', 10), background='#f4f6fb', foreground='#24324b')
+        style.configure('TButton', padding=(12, 8))
+        style.configure('TEntry', padding=6)
+        style.configure('Treeview', background='white', fieldbackground='white', rowheight=32)
+        style.configure('Treeview.Heading', font=('DejaVu Sans', 10, 'bold'), padding=8)
+        style.map('Treeview', background=[('selected', '#315cbb')], foreground=[('selected', 'white')])
+        style.configure('Title.TLabel', font=('DejaVu Sans', 22, 'bold'))
+        self.geometry('1280x800')
+        self.minsize(1080, 680)
         self.columnconfigure(0, weight=1)
-        self.rowconfigure(0, weight=1)
+        self.rowconfigure(0, weight=0)
         self.create_widgets()
         self.load_courses()
         self.bind('<Configure>', self.on_root_resize)
+        self.bind('<Control-n>', lambda event: self.add_course_dialog())
+        self.bind('<Control-s>', lambda event: self.save_current_course())
+        self.bind('<Control-f>', lambda event: self.search_entry.focus_set())
+        self.protocol('WM_DELETE_WINDOW', self.close_app)
 
         # démarrer la vérification de mise à jour à chaque lancement
         try:
@@ -440,13 +456,19 @@ class CourseManagerApp(tk.Tk):
     # pour des raisons de lisibilité dans le canevas, le code complet suit ci-dessous.
 
     def create_widgets(self):
+        header = ttk.Frame(self, padding=(20, 16))
+        header.grid(row=0, column=0, sticky='ew')
+        ttk.Label(header, text='OrganiseTesCours', style='Title.TLabel').pack(anchor='w')
+        ttk.Label(header, text='Planifiez vos échéances, suivez vos progrès et retrouvez vos ressources.').pack(anchor='w', pady=(4, 12))
+        self.dashboard_var = tk.StringVar()
+        ttk.Label(header, textvariable=self.dashboard_var, font=('DejaVu Sans', 11, 'bold')).pack(anchor='w')
         top_frame = ttk.Frame(self)
-        top_frame.grid(row=0, column=0, sticky='ew', padx=8, pady=6)
+        top_frame.grid(row=1, column=0, sticky='ew', padx=8, pady=6)
         top_frame.columnconfigure(1, weight=1)
 
         ttk.Label(top_frame, text='Recherche :').grid(row=0, column=0, sticky='w')
         self.search_var = tk.StringVar()
-        search_entry = ttk.Entry(top_frame, textvariable=self.search_var)
+        search_entry = self.search_entry = ttk.Entry(top_frame, textvariable=self.search_var)
         search_entry.grid(row=0, column=1, sticky='ew', padx=6)
         search_entry.bind('<KeyRelease>', lambda e: self.load_courses())
 
@@ -456,20 +478,35 @@ class CourseManagerApp(tk.Tk):
         ttk.Button(btns, text='Importer (JSON)', command=self.import_json).pack(side='left', padx=6)
         ttk.Button(btns, text='Exporter (JSON)', command=self.export_json).pack(side='left', padx=6)
 
+        ttk.Button(btns, text='Sauvegarder la base', command=self.backup_database).pack(side='left', padx=6)
+        filters = ttk.Frame(top_frame)
+        filters.grid(row=1, column=0, columnspan=3, sticky='w', pady=10)
+        self.filter_var = tk.StringVar(value='Tous')
+        self.sort_var = tk.StringVar(value='Échéance')
+        for label, variable, values in [('Afficher', self.filter_var, ('Tous', 'À faire', 'Terminés', 'En retard', 'Cette semaine')), ('Trier par', self.sort_var, ('Échéance', 'Nom', 'Priorité'))]:
+            ttk.Label(filters, text=label).pack(side='left', padx=(6, 8))
+            box = ttk.Combobox(filters, textvariable=variable, values=values, state='readonly', width=16)
+            box.pack(side='left', padx=(0, 16))
+            box.bind('<<ComboboxSelected>>', lambda event: self.load_courses())
+
         paned = ttk.Panedwindow(self, orient='horizontal')
-        paned.grid(row=1, column=0, sticky='nsew', padx=8, pady=6)
-        self.rowconfigure(1, weight=1)
+        paned.grid(row=2, column=0, sticky='nsew', padx=8, pady=6)
+        self.rowconfigure(2, weight=1)
 
         left_frame = ttk.Frame(paned)
         left_frame.columnconfigure(0, weight=1)
         left_frame.rowconfigure(0, weight=1)
         paned.add(left_frame, weight=1)
 
-        self.tree = ttk.Treeview(left_frame, columns=('teacher', 'due', 'done'), show='tree headings', selectmode='browse')
+        self.tree = ttk.Treeview(left_frame, columns=('teacher', 'due', 'priority', 'done'), show='tree headings', selectmode='browse')
         self.tree.heading('#0', text='Nom')
         self.tree.heading('teacher', text='Professeur')
         self.tree.heading('due', text='Échéance')
-        self.tree.heading('done', text='Fait')
+        self.tree.heading('done', text='Statut')
+        self.tree.heading('priority', text='Priorité')
+        self.tree.column('priority', width=90, anchor='center')
+        self.tree.tag_configure('overdue', foreground='#b42318', background='#fff0ee')
+        self.tree.tag_configure('done', foreground='#39715b')
         self.tree.column('#0', anchor='w')
         self.tree.column('teacher', anchor='w')
         self.tree.column('due', width=120, anchor='center')
@@ -493,7 +530,7 @@ class CourseManagerApp(tk.Tk):
 
         self.name_var = tk.StringVar()
         self.teacher_var = tk.StringVar()
-        self.description_text = tk.Text(details, height=6)
+        self.description_text = tk.Text(details, height=6, wrap='word', font=('DejaVu Sans', 11), relief='flat', padx=10, pady=10, undo=True)
 
         ttk.Label(details, text='Nom :').grid(row=0, column=0, sticky='w', padx=4, pady=2)
         ttk.Entry(details, textvariable=self.name_var).grid(row=0, column=1, sticky='ew', padx=4, pady=2)
@@ -511,8 +548,11 @@ class CourseManagerApp(tk.Tk):
             self.due_widget = ttk.Entry(details, textvariable=self.due_var)
         self.due_widget.grid(row=3, column=1, sticky='w', padx=4, pady=2)
 
+        self.priority_var = tk.StringVar(value='Normale')
+        ttk.Label(details, text='Priorité :').grid(row=4, column=0, sticky='w', padx=4, pady=6)
+        ttk.Combobox(details, textvariable=self.priority_var, values=('Basse', 'Normale', 'Haute'), state='readonly').grid(row=4, column=1, sticky='w', padx=4)
         btn_frame = ttk.Frame(details)
-        btn_frame.grid(row=4, column=0, columnspan=2, sticky='e', pady=6)
+        btn_frame.grid(row=5, column=0, columnspan=2, sticky='e', pady=6)
         ttk.Button(btn_frame, text='Enregistrer', command=self.save_current_course).pack(side='left', padx=4)
         ttk.Button(btn_frame, text='Supprimer', command=self.delete_current_course).pack(side='left', padx=4)
         ttk.Button(btn_frame, text='Marquer comme fait', command=self.toggle_done).pack(side='left', padx=4)
@@ -541,25 +581,34 @@ class CourseManagerApp(tk.Tk):
 
         self.status_var = tk.StringVar()
         status = ttk.Label(self, textvariable=self.status_var, relief='sunken', anchor='w')
-        status.grid(row=2, column=0, sticky='ew')
+        status.grid(row=3, column=0, sticky='ew')
 
     def load_courses(self):
-        q = self.search_var.get().strip()
-        c = self.conn.cursor()
-        if q:
-            c.execute("SELECT id, name, teacher, due_date, done FROM courses WHERE name LIKE ? OR teacher LIKE ? ORDER BY due_date IS NULL, due_date", (f'%{q}%', f'%{q}%'))
-        else:
-            c.execute("SELECT id, name, teacher, due_date, done FROM courses ORDER BY due_date IS NULL, due_date")
-        rows = c.fetchall()
-        for item in self.tree.get_children():
-            self.tree.delete(item)
-        for r in rows:
-            _id, name, teacher, due, done = r
-            due_display = due if due else ''
-            done_display = '✅' if done else ''
-            self.tree.insert('', 'end', iid=str(_id), text=name, values=(teacher, due_display, done_display))
-        self.status_var.set(f'{len(rows)} cours chargés')
-        self.after(50, self.adjust_columns)
+        selected = self.tree.selection()
+        q = self.search_var.get().strip().casefold()
+        today = datetime.date.today().isoformat()
+        week = (datetime.date.today() + datetime.timedelta(days=7)).isoformat()
+        rows = self.conn.execute('SELECT id, name, teacher, due_date, done, priority FROM courses').fetchall()
+        total = len(rows)
+        completed = sum(bool(r[4]) for r in rows)
+        overdue = sum(bool(r[3] and r[3] < today and not r[4]) for r in rows)
+        self.dashboard_var.set(f'{total} cours   •   {total - completed} à faire   •   {completed} terminés   •   {overdue} en retard')
+        mode = self.filter_var.get()
+        rows = [r for r in rows if (not q or q in f'{r[1]} {r[2] or ""}'.casefold())
+                and (mode != 'À faire' or not r[4]) and (mode != 'Terminés' or r[4])
+                and (mode != 'En retard' or (r[3] and r[3] < today and not r[4]))
+                and (mode != 'Cette semaine' or (r[3] and today <= r[3] <= week and not r[4]))]
+        order = self.sort_var.get()
+        rows.sort(key=lambda r: (r[1].casefold(), r[0]) if order == 'Nom' else
+                  ({'Haute': 0, 'Normale': 1, 'Basse': 2}.get(r[5], 1), r[3] or '9999', r[0]) if order == 'Priorité' else
+                  (r[3] or '9999', r[1].casefold(), r[0]))
+        self.tree.delete(*self.tree.get_children())
+        for cid, name, teacher, due, done, priority in rows:
+            tag = 'done' if done else 'overdue' if due and due < today else ''
+            self.tree.insert('', 'end', iid=str(cid), text=name, values=(teacher or '', due or '—', priority, 'Terminé' if done else 'À faire'), tags=(tag,))
+        if selected and self.tree.exists(selected[0]):
+            self.tree.selection_set(selected[0])
+        self.status_var.set(f'{len(rows)} cours affichés' if rows else 'Aucun cours — ajoutez un cours ou ajustez les filtres.')
 
     def on_course_select(self):
         sel = self.tree.selection()
@@ -572,6 +621,7 @@ class CourseManagerApp(tk.Tk):
         if not row:
             return
         name, teacher, desc, due, done = row
+        self.priority_var.set(self.conn.execute('SELECT priority FROM courses WHERE id=?', (course_id,)).fetchone()[0])
         self.current_course_id = course_id
         self.name_var.set(name)
         self.teacher_var.set(teacher or '')
@@ -641,6 +691,9 @@ class CourseManagerApp(tk.Tk):
             messagebox.showinfo('Info', 'Aucun cours sélectionné')
             return
         name = self.name_var.get().strip()
+        if not name:
+            messagebox.showwarning('Nom requis', 'Indiquez un nom pour ce cours.')
+            return
         teacher = self.teacher_var.get().strip()
         description = self.description_text.get('1.0', 'end').strip()
         if USE_TKCALENDAR:
@@ -656,7 +709,7 @@ class CourseManagerApp(tk.Tk):
                     messagebox.showerror('Erreur', 'Format de date invalide (attendu YYYY-MM-DD)')
                     return
         c = self.conn.cursor()
-        c.execute('UPDATE courses SET name=?, teacher=?, description=?, due_date=? WHERE id=?', (name, teacher, description, due, self.current_course_id))
+        c.execute('UPDATE courses SET name=?, teacher=?, description=?, due_date=?, priority=? WHERE id=?', (name, teacher, description, due, self.priority_var.get(), self.current_course_id))
         self.conn.commit()
         self.load_courses()
         self.status_var.set('Cours enregistré')
@@ -792,16 +845,16 @@ class CourseManagerApp(tk.Tk):
         if not path:
             return
         c = self.conn.cursor()
-        c.execute('SELECT id, name, teacher, description, due_date, done FROM courses')
+        c.execute('SELECT id, name, teacher, description, due_date, done, priority FROM courses')
         courses = []
         for r in c.fetchall():
-            cid, name, teacher, desc, due, done = r
+            cid, name, teacher, desc, due, done, priority = r
             c2 = self.conn.cursor()
             c2.execute('SELECT path, note, filename FROM resources WHERE course_id=?', (cid,))
             res = [{'path':row[0], 'note':row[1], 'filename':row[2]} for row in c2.fetchall()]
-            courses.append({'id':cid,'name':name,'teacher':teacher,'description':desc,'due_date':due,'done':done,'resources':res})
+            courses.append({'id':cid,'name':name,'teacher':teacher,'description':desc,'due_date':due,'done':done,'priority':priority,'resources':res})
         with open(path, 'w', encoding='utf-8') as f:
-            json.dump({'exported_at': datetime.datetime.utcnow().isoformat(), 'courses': courses}, f, ensure_ascii=False, indent=2)
+            json.dump({'exported_at': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'courses': courses}, f, ensure_ascii=False, indent=2)
         self.status_var.set('Export terminé')
         messagebox.showinfo('Export', 'Export JSON effectué (les blobs binaires ne sont pas inclus)')
 
@@ -819,7 +872,7 @@ class CourseManagerApp(tk.Tk):
             due = cobj.get('due_date')
             done = cobj.get('done') or 0
             c = self.conn.cursor()
-            c.execute('INSERT INTO courses (name, teacher, description, due_date, done) VALUES (?,?,?,?,?)', (name, teacher, desc, due, done))
+            c.execute('INSERT INTO courses (name, teacher, description, due_date, done, priority) VALUES (?,?,?,?,?,?)', (name, teacher, desc, due, done, cobj.get('priority') if cobj.get('priority') in ('Basse', 'Normale', 'Haute') else 'Normale'))
             cid = c.lastrowid
             for r in cobj.get('resources', []):
                 pathr = r.get('path')
@@ -841,13 +894,32 @@ class CourseManagerApp(tk.Tk):
         self.load_courses()
         messagebox.showinfo('Import', f'Import terminé : {inserted} cours ajoutés')
 
+    def backup_database(self):
+        path = filedialog.asksaveasfilename(title='Sauvegarde complète (cours et fichiers)', defaultextension='.db', initialfile=f'cours-{datetime.date.today()}.db', filetypes=[('Base SQLite', '*.db')])
+        if not path:
+            return
+        source = self.conn.execute('PRAGMA database_list').fetchone()[2]
+        if source and os.path.realpath(source) == os.path.realpath(path):
+            messagebox.showerror('Sauvegarde', 'Choisissez un fichier différent de la base utilisée.')
+            return
+        try:
+            with sqlite3.connect(path) as destination:
+                self.conn.backup(destination)
+            self.status_var.set('Sauvegarde complète créée : cours et pièces jointes inclus.')
+        except sqlite3.Error as error:
+            messagebox.showerror('Sauvegarde impossible', str(error))
+
+    def close_app(self):
+        self.conn.close()
+        self.destroy()
+
     def adjust_columns(self):
         try:
             total = self.tree.winfo_width()
             if total <= 0:
                 return
             name_w = int(total * 0.5)
-            rest = max(total - name_w, 180)
+            rest = max(total - name_w - 90, 180)
             teacher_w = int(rest * 0.45)
             due_w = int(rest * 0.35)
             done_w = max(60, rest - teacher_w - due_w)
