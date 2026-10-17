@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.venv/
+courses.db
+courses.db-*
+build/
+dist/

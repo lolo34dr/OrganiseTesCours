@@ -35,19 +35,18 @@ from tkinter import ttk, filedialog, messagebox
 import gzip
 import tempfile
 import threading
+import queue
 import urllib.request
 import urllib.error
 import webbrowser
-import hashlib
-import shutil
-import zipfile
-import time
+import base64
+import zlib
+from documents import DocumentEditor, DocumentLibrary, ensure_schema, normalize_document
 
 # Version locale de l'application
-CURRENT_VERSION = '6.0'
+CURRENT_VERSION = '7.0'
 # URL fournie (vérifiée à chaque lancement)
 UPDATE_URL = 'https://raw.githubusercontent.com/lolo34dr/OrganiseTesCours/refs/heads/main/version.json'
-AUTO_APPLY_UPDATE = False
 
 USE_TKCALENDAR = False
 try:
@@ -83,6 +82,7 @@ def init_db():
         c.execute("ALTER TABLE courses ADD COLUMN priority TEXT NOT NULL DEFAULT 'Normale'")
     conn.commit()
     migrate_resources_table(conn)
+    ensure_schema(conn)
     return conn
 
 def migrate_resources_table(conn):
@@ -134,218 +134,21 @@ def open_file_with_default(path):
 
 # --- update check helpers ---
 
-def _sha256_of_file(path):
-    h = hashlib.sha256()
-    with open(path, 'rb') as f:
-        for chunk in iter(lambda: f.read(8192), b''):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def _download_to_temp(url, timeout=30):
-    try:
-        req = urllib.request.Request(url, headers={'User-Agent': 'OrganiseTesCours-Updater/1.0'})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            # déterminer extension si possible
-            ct = resp.headers.get('Content-Type', '').lower()
-            data = resp.read()
-            # nom temporaire
-            suffix = ''
-            if url.lower().endswith('.zip'):
-                suffix = '.zip'
-            elif url.lower().endswith('.exe'):
-                suffix = '.exe'
-            elif url.lower().endswith('.py'):
-                suffix = '.py'
-            # write temp
-            tmpf = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
-            tmpf.write(data)
-            tmpf.flush()
-            tmpf.close()
-            return tmpf.name
-    except Exception as e:
-        return None
-    
-def _apply_update_file(downloaded_path, expected_sha256=None, restart=True):
-    """
-    downloaded_path: chemin du fichier téléchargé (peut être .py, .zip, .exe).
-    expected_sha256: hex string ou None.
-    restart: si True, redémarre l'application après remplacement.
-    Retourne True si appliqué avec succès.
-    """
-    try:
-        if expected_sha256:
-            got = _sha256_of_file(downloaded_path)
-            if got.lower() != expected_sha256.lower():
-                # checksum mismatch
-                return False, f"SHA256 mismatch (got {got})"
-
-        # déterminer cible : si script non compilé -> remplacer le fichier courant (sys.argv[0])
-        running_exec = os.path.abspath(sys.argv[0])  # script courant (main.py)
-        running_binary = os.path.abspath(sys.executable)  # interpréteur ou exe compilé
-
-        # CASE 1 : ZIP -> extraire les fichiers à la racine du projet (écrase les fichiers existants after backup)
-        if zipfile.is_zipfile(downloaded_path):
-            # sauvegarde : create backup dir with timestamp
-            backup_dir = os.path.join(os.path.dirname(running_exec), f'backup_{int(time.time())}')
-            os.makedirs(backup_dir, exist_ok=True)
-            # copy current files that will be overwritten: we will extract zip and overwrite files; backup all files in zip if exist
-            with zipfile.ZipFile(downloaded_path, 'r') as z:
-                for member in z.namelist():
-                    target = os.path.join(os.path.dirname(running_exec), member)
-                    if os.path.exists(target):
-                        # make sure subdirs exist in backup
-                        destbackup = os.path.join(backup_dir, member)
-                        os.makedirs(os.path.dirname(destbackup), exist_ok=True)
-                        shutil.copy2(target, destbackup)
-                # extract all (overwrite)
-                z.extractall(os.path.dirname(running_exec))
-            # done
-            applied = True
-
-        else:
-            # single file (py or exe)
-            # if the downloaded file is an exe and current process is an exe (pyinstaller), replace executable
-            downloaded_name = os.path.basename(downloaded_path)
-            if downloaded_name.lower().endswith('.exe') and os.path.basename(running_binary).lower().endswith('.exe') and running_binary != sys.executable:
-                # try to replace the running executable
-                target_bin = running_binary
-                backup_bin = target_bin + f'.bak_{int(time.time())}'
-                try:
-                    shutil.copy2(target_bin, backup_bin)
-                except Exception:
-                    pass
-                try:
-                    # On Windows, replacing running exe may fail; try move after process exits.
-                    # We'll write the new exe next to current and schedule replacement on restart.
-                    shutil.copy2(downloaded_path, target_bin)
-                    applied = True
-                except Exception as e:
-                    # fallback: write next to it and notify manual replace
-                    alt = target_bin + '.new'
-                    shutil.copy2(downloaded_path, alt)
-                    return False, f"Impossible d'écraser l'exécutable en cours. Nouveau fichier écrit : {alt}"
-            else:
-                # assume replace script file (main.py)
-                target_script = running_exec
-                backup_script = target_script + f'.bak_{int(time.time())}'
-                try:
-                    shutil.copy2(target_script, backup_script)
-                except Exception:
-                    pass
-                try:
-                    shutil.copy2(downloaded_path, target_script)
-                    applied = True
-                except Exception as e:
-                    return False, f"Erreur écriture fichier : {e}"
-
-        # nettoyage du temp
-        try:
-            os.remove(downloaded_path)
-        except Exception:
-            pass
-
-        if applied and restart:
-            try:
-                # redémarrage : relancer python avec mêmes arguments
-                python = sys.executable
-                os.execv(python, [python] + sys.argv)
-            except Exception:
-                # si execv échoue, on renvoie True quand même (mise à jour appliquée)
-                return True, "Mise à jour appliquée (redémarrage automatique échoué). Relance manuelle requise."
-        return True, "Mise à jour appliquée"
-    except Exception as e:
-        return False, str(e)
-    
 def _notify_update_on_ui(root, remote_info):
-    """
-    Améliorée : propose 'Ouvrir la page', 'Mettre à jour maintenant' ou 'Plus tard'.
-    Si AUTO_APPLY_UPDATE=True -> télécharge et applique automatiquement.
-    """
-    # normalisation
-    if remote_info is None:
+    if not isinstance(remote_info, dict) or 'version' not in remote_info:
         return
-    if isinstance(remote_info, (int, float, str)):
-        remote_info = {'version': str(remote_info)}
-    if not isinstance(remote_info, dict):
+    if _compare_versions(CURRENT_VERSION, str(remote_info['version'])) >= 0:
         return
-    if 'version' not in remote_info:
-        for k in ('ver','v','release'):
-            if k in remote_info:
-                remote_info['version'] = remote_info[k]
-                break
-    if 'version' not in remote_info:
-        return
+    # The application now has multiple modules: replacing main.py alone breaks it.
+    # Never replace code or restart while course documents can be unsaved.
+    message = (f"Version {remote_info['version']} disponible.\n\n"
+               "Enregistrez vos documents et sauvegardez vos cours, puis fermez l’application.\n"
+               "Dans le dossier du projet : git pull origin main\n"
+               "Relancez ensuite : python main.py\n\n"
+               "Ouvrir la page GitHub pour télécharger le projet complet ?")
+    if messagebox.askyesno('Mise à jour disponible', message, parent=root):
+        webbrowser.open('https://github.com/lolo34dr/OrganiseTesCours')
 
-    remote_ver = str(remote_info.get('version'))
-    if not remote_ver:
-        return
-    try:
-        cmp = _compare_versions(CURRENT_VERSION, remote_ver)
-    except Exception:
-        cmp = -1
-    if cmp >= 0:
-        return
-
-    changelog = remote_info.get('changelog') or remote_info.get('notes') or ''
-    download = remote_info.get('download_url') or remote_info.get('url') or remote_info.get('html_url')
-    expected_sha = remote_info.get('sha256')
-
-    msg = f"Nouvelle version disponible : {remote_ver}\\nVotre version : {CURRENT_VERSION}\\n\\n"
-    if changelog:
-        msg += f"Changelog :\\n{changelog}\\n\\n"
-    msg += "Que voulez-vous faire ?"
-
-    def ask_user():
-        try:
-            # Si AUTO_APPLY_UPDATE activé -> lancer update direct en thread
-            if AUTO_APPLY_UPDATE and download:
-                if messagebox.askyesno('Mise à jour automatique', f"Version {remote_ver} disponible. Appliquer maintenant ? (AUTO_APPLY_UPDATE activé)"):
-                    # lancer update dans un thread
-                    def worker_update():
-                        tmp = _download_to_temp(download)
-                        if not tmp:
-                            root.after(100, lambda: messagebox.showerror('Erreur', 'Téléchargement de la mise à jour échoué')) 
-                            return
-                        ok, info = _apply_update_file(tmp, expected_sha256=expected_sha, restart=True)
-                        if not ok:
-                            root.after(100, lambda: messagebox.showerror('Erreur mise à jour', info))
-                    threading.Thread(target=worker_update, daemon=True).start()
-                return
-
-            # sinon proposer choix
-            choice = messagebox.askquestion('Mise à jour disponible', msg, icon='info')
-            # messagebox.askquestion renvoie 'yes'/'no'. On veut proposer 3 choix ->
-            # on fait une nouvelle fenêtre custom si on veut 3 boutons. Simpler: yes -> Update now, no -> Open page
-            if choice == 'yes':
-                if not download:
-                    messagebox.showinfo('Info', 'Aucun lien de téléchargement fourni. Ouverture de la page si disponible.')
-                    if remote_info.get('html_url'):
-                        webbrowser.open(remote_info.get('html_url'))
-                    return
-                # start background update
-                def worker_update2():
-                    tmp = _download_to_temp(download)
-                    if not tmp:
-                        root.after(100, lambda: messagebox.showerror('Erreur', 'Téléchargement de la mise à jour échoué'))
-                        return
-                    ok, info = _apply_update_file(tmp, expected_sha256=expected_sha, restart=True)
-                    if not ok:
-                        root.after(100, lambda: messagebox.showerror('Erreur mise à jour', info))
-                threading.Thread(target=worker_update2, daemon=True).start()
-            else:
-                # 'no' -> ouvrir page de téléchargement si disponible
-                if download:
-                    try:
-                        webbrowser.open(download)
-                    except Exception:
-                        messagebox.showinfo('Info', f'Ouvrez manuellement : {download}')
-                else:
-                    messagebox.showinfo('Info', 'Aucun lien de téléchargement fourni.')
-        except Exception:
-            pass
-
-    root.after(100, ask_user)
 
 def _compare_versions(a, b):
     """Compare semantic-like versions 'a' and 'b'.
@@ -408,20 +211,28 @@ def _fetch_update_info(url, timeout=6):
 
 
 def start_update_check(root):
-    # lancer la vérification dans un thread séparé pour ne pas bloquer l'UI
+    result = queue.Queue()
     def worker():
-        info = _fetch_update_info(UPDATE_URL)
-        if info:
-            # notifier sur l'UI thread
-            _notify_update_on_ui(root, info)
-    t = threading.Thread(target=worker, daemon=True)
-    t.start()
+        result.put(_fetch_update_info(UPDATE_URL))
+    def poll():
+        try:
+            info = result.get_nowait()
+        except queue.Empty:
+            root._update_job = root.after(150, poll)
+        else:
+            root._update_job = None
+            if info:
+                _notify_update_on_ui(root, info)
+    threading.Thread(target=worker, daemon=True).start()
+    root._update_job = root.after(150, poll)
 
 
 class CourseManagerApp(tk.Tk):
     def __init__(self, conn):
         super().__init__()
         self.conn = conn
+        self.document_editors = []
+        self._resize_job = None
         self.title('OrganiseTesCours — Votre espace de travail')
         self.configure(background='#f4f6fb')
         style = ttk.Style(self)
@@ -557,6 +368,8 @@ class CourseManagerApp(tk.Tk):
         ttk.Button(btn_frame, text='Supprimer', command=self.delete_current_course).pack(side='left', padx=4)
         ttk.Button(btn_frame, text='Marquer comme fait', command=self.toggle_done).pack(side='left', padx=4)
 
+        ttk.Button(btn_frame, text='Documents / éditeur', command=self.open_documents).pack(side='left', padx=4)
+
         res_frame = ttk.LabelFrame(right_frame, text='Ressources liées')
         res_frame.grid(row=1, column=0, sticky='nsew', padx=6, pady=6)
         res_frame.columnconfigure(0, weight=1)
@@ -653,38 +466,54 @@ class CourseManagerApp(tk.Tk):
                 display_fname = '...' + display_fname[-117:]
             self.res_tree.insert('', 'end', iid=str(_id), values=(display_fname, note or ''))
         self.status_var.set(f'{len(rows)} ressources chargées')
-        self.after(50, self.adjust_columns)
+        self.schedule_column_resize()
 
     def add_course_dialog(self):
         dialog = tk.Toplevel(self)
-        dialog.title('Ajouter un cours')
-        dialog.geometry('400x300')
-
-        name_var = tk.StringVar()
-        teacher_var = tk.StringVar()
-        ttk.Label(dialog, text='Nom :').pack(anchor='w', padx=8, pady=4)
-        ttk.Entry(dialog, textvariable=name_var).pack(fill='x', padx=8)
-        ttk.Label(dialog, text='Professeur :').pack(anchor='w', padx=8, pady=4)
-        ttk.Entry(dialog, textvariable=teacher_var).pack(fill='x', padx=8)
-        ttk.Label(dialog, text='Description :').pack(anchor='w', padx=8, pady=4)
-        desc = tk.Text(dialog, height=6)
-        desc.pack(fill='both', expand=True, padx=8)
+        dialog.title('Nouveau cours')
+        dialog.geometry('480x500')
+        dialog.minsize(420, 440)
+        dialog.transient(self)
+        dialog.grab_set()
+        name_var, teacher_var = tk.StringVar(), tk.StringVar()
+        due_var, priority_var = tk.StringVar(), tk.StringVar(value='Normale')
+        fields = [('Nom du cours *', name_var), ('Professeur', teacher_var), ('Échéance (YYYY-MM-DD, facultatif)', due_var)]
+        for index, (label, variable) in enumerate(fields):
+            ttk.Label(dialog, text=label).pack(anchor='w', padx=16, pady=(10, 4))
+            entry = ttk.Entry(dialog, textvariable=variable)
+            entry.pack(fill='x', padx=16)
+            if index == 0:
+                entry.focus_set()
+        ttk.Label(dialog, text='Priorité').pack(anchor='w', padx=16, pady=(10, 4))
+        ttk.Combobox(dialog, values=('Basse', 'Normale', 'Haute'), textvariable=priority_var, state='readonly').pack(fill='x', padx=16)
+        ttk.Label(dialog, text='Description').pack(anchor='w', padx=16, pady=(10, 4))
+        desc = tk.Text(dialog, height=5, wrap='word', font=('Arial', 11), undo=True)
+        desc.pack(fill='both', expand=True, padx=16)
 
         def create_course():
-            name = name_var.get().strip()
-            teacher = teacher_var.get().strip()
-            description = desc.get('1.0', 'end').strip()
+            name, due = name_var.get().strip(), due_var.get().strip() or None
             if not name:
-                messagebox.showwarning('Erreur', 'Le nom du cours est requis')
+                messagebox.showwarning('Nom requis', 'Le nom du cours est requis.', parent=dialog)
                 return
-            c = self.conn.cursor()
-            c.execute('INSERT INTO courses (name, teacher, description) VALUES (?,?,?)', (name, teacher, description))
-            self.conn.commit()
+            if due:
+                try:
+                    due = datetime.datetime.strptime(due, '%Y-%m-%d').date().isoformat()
+                except ValueError:
+                    messagebox.showerror('Date invalide', 'Utilisez le format YYYY-MM-DD.', parent=dialog)
+                    return
+            with self.conn:
+                cursor = self.conn.execute('INSERT INTO courses(name,teacher,description,due_date,priority) VALUES(?,?,?,?,?)',
+                                           (name, teacher_var.get().strip(), desc.get('1.0', 'end').strip(), due, priority_var.get()))
             dialog.destroy()
+            self.search_var.set('')
+            self.filter_var.set('Tous')
             self.load_courses()
-            self.status_var.set('Cours ajouté')
+            self.tree.selection_set(str(cursor.lastrowid))
+            self.tree.see(str(cursor.lastrowid))
+            self.on_course_select()
+            self.status_var.set('Cours créé. Vous pouvez maintenant ajouter des documents.')
 
-        ttk.Button(dialog, text='Créer', command=create_course).pack(pady=8)
+        ttk.Button(dialog, text='Créer le cours', command=create_course).pack(pady=12)
 
     def save_current_course(self):
         if not hasattr(self, 'current_course_id'):
@@ -718,11 +547,15 @@ class CourseManagerApp(tk.Tk):
         if not hasattr(self, 'current_course_id'):
             messagebox.showinfo('Info', 'Aucun cours sélectionné')
             return
-        if not messagebox.askyesno('Confirmer', 'Supprimer ce cours et toutes ses ressources ?'):
+        if any(editor.winfo_exists() and editor.course_id == self.current_course_id for editor in self.document_editors):
+            messagebox.showinfo('Documents ouverts', 'Fermez les documents de ce cours avant de le supprimer.')
+            return
+        if not messagebox.askyesno('Confirmer', 'Supprimer ce cours, ses documents et toutes ses ressources ?'):
             return
         c = self.conn.cursor()
         c.execute('DELETE FROM courses WHERE id=?', (self.current_course_id,))
         c.execute('DELETE FROM resources WHERE course_id=?', (self.current_course_id,))
+        c.execute('DELETE FROM documents WHERE course_id=?', (self.current_course_id,))
         self.conn.commit()
         delattr(self, 'current_course_id')
         self.load_courses()
@@ -731,6 +564,10 @@ class CourseManagerApp(tk.Tk):
         self.teacher_var.set('')
         if not USE_TKCALENDAR:
             self.due_var.set('')
+        self.priority_var.set('Normale')
+        for window in self.winfo_children():
+            if isinstance(window, DocumentLibrary) and not self.conn.execute('SELECT 1 FROM courses WHERE id=?', (window.course_id,)).fetchone():
+                window.destroy()
         self.status_var.set('Cours supprimé')
 
     def toggle_done(self):
@@ -840,59 +677,107 @@ class CourseManagerApp(tk.Tk):
         self.load_resources(self.current_course_id)
         self.status_var.set('Ressource supprimée')
 
+    def open_documents(self):
+        if not hasattr(self, 'current_course_id'):
+            messagebox.showinfo('Documents', 'Sélectionnez un cours pour ouvrir ses documents.')
+            return
+        DocumentLibrary(self, self.current_course_id)
+
+    def open_document(self, course_id, document_id=None, on_saved=None):
+        self.document_editors = [editor for editor in self.document_editors if editor.winfo_exists()]
+        for editor in self.document_editors:
+            if document_id is not None and editor.document_id == document_id:
+                editor.lift()
+                editor.focus_force()
+                return editor
+        try:
+            editor = DocumentEditor(self, self.conn, course_id, document_id, on_saved)
+            self.document_editors.append(editor)
+            return editor
+        except (ValueError, sqlite3.Error) as error:
+            messagebox.showerror('Document', str(error))
+
     def export_json(self):
-        path = filedialog.asksaveasfilename(defaultextension='.json', filetypes=[('JSON files', '*.json')], title='Exporter en JSON')
+        path = filedialog.asksaveasfilename(defaultextension='.json', filetypes=[('JSON', '*.json')], title='Exporter cours, documents et fichiers')
         if not path:
             return
-        c = self.conn.cursor()
-        c.execute('SELECT id, name, teacher, description, due_date, done, priority FROM courses')
-        courses = []
-        for r in c.fetchall():
-            cid, name, teacher, desc, due, done, priority = r
-            c2 = self.conn.cursor()
-            c2.execute('SELECT path, note, filename FROM resources WHERE course_id=?', (cid,))
-            res = [{'path':row[0], 'note':row[1], 'filename':row[2]} for row in c2.fetchall()]
-            courses.append({'id':cid,'name':name,'teacher':teacher,'description':desc,'due_date':due,'done':done,'priority':priority,'resources':res})
-        with open(path, 'w', encoding='utf-8') as f:
-            json.dump({'exported_at': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'courses': courses}, f, ensure_ascii=False, indent=2)
-        self.status_var.set('Export terminé')
-        messagebox.showinfo('Export', 'Export JSON effectué (les blobs binaires ne sont pas inclus)')
+        try:
+            courses = []
+            for cid, name, teacher, desc, due, done, priority in self.conn.execute('SELECT id,name,teacher,description,due_date,done,priority FROM courses'):
+                resources = [{'path': p, 'note': note, 'filename': filename,
+                              'data_base64': base64.b64encode(blob).decode('ascii') if blob is not None else None}
+                             for p, note, filename, blob in self.conn.execute('SELECT path,note,filename,data FROM resources WHERE course_id=?', (cid,))]
+                documents = [{'title': title, 'content': json.loads(content)} for title, content in
+                             self.conn.execute('SELECT title,content FROM documents WHERE course_id=? ORDER BY id', (cid,))]
+                courses.append(dict(name=name, teacher=teacher, description=desc, due_date=due, done=done,
+                                    priority=priority, resources=resources, documents=documents))
+            with open(path, 'w', encoding='utf-8') as output:
+                json.dump({'format_version': 2, 'exported_at': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'courses': courses}, output, ensure_ascii=False, indent=2)
+            self.status_var.set('Export terminé : cours, documents et pièces jointes inclus.')
+        except (OSError, ValueError, sqlite3.Error) as error:
+            messagebox.showerror('Export impossible', str(error))
 
     def import_json(self):
-        path = filedialog.askopenfilename(title='Importer JSON', filetypes=[('JSON files','*.json')])
+        path = filedialog.askopenfilename(title='Importer des cours (les cours existants sont conservés)', filetypes=[('JSON', '*.json')])
         if not path:
             return
-        with open(path, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-        inserted = 0
-        for cobj in data.get('courses', []):
-            name = cobj.get('name') or 'Sans nom'
-            teacher = cobj.get('teacher')
-            desc = cobj.get('description')
-            due = cobj.get('due_date')
-            done = cobj.get('done') or 0
-            c = self.conn.cursor()
-            c.execute('INSERT INTO courses (name, teacher, description, due_date, done, priority) VALUES (?,?,?,?,?,?)', (name, teacher, desc, due, done, cobj.get('priority') if cobj.get('priority') in ('Basse', 'Normale', 'Haute') else 'Normale'))
-            cid = c.lastrowid
-            for r in cobj.get('resources', []):
-                pathr = r.get('path')
-                note = r.get('note')
-                filename = r.get('filename')
-                data_blob = None
-                if pathr and os.path.exists(pathr):
-                    try:
-                        with open(pathr, 'rb') as f2:
-                            data_blob = gzip.compress(f2.read())
-                    except Exception:
-                        data_blob = None
-                if data_blob:
-                    c.execute('INSERT INTO resources (course_id, path, filename, data, note) VALUES (?,?,?,?,?)', (cid, pathr, filename, sqlite3.Binary(data_blob), note))
-                else:
-                    c.execute('INSERT INTO resources (course_id, path, filename, note) VALUES (?,?,?,?)', (cid, pathr, filename, note))
-            inserted += 1
-        self.conn.commit()
-        self.load_courses()
-        messagebox.showinfo('Import', f'Import terminé : {inserted} cours ajoutés')
+        try:
+            if os.path.getsize(path) > 100_000_000:
+                raise ValueError('Fichier trop volumineux (100 Mo maximum).')
+            with open(path, 'r', encoding='utf-8-sig') as source:
+                data = json.load(source)
+            if not isinstance(data, dict) or not isinstance(data.get('courses'), list):
+                raise ValueError('Le fichier doit contenir une liste « courses ».')
+            if data.get('format_version', 1) not in (1, 2):
+                raise ValueError('Version de sauvegarde non prise en charge.')
+            prepared = []
+            # Validate everything before starting the transaction.
+            for obj in data['courses']:
+                if not isinstance(obj, dict) or not isinstance(obj.get('name'), str) or not obj['name'].strip():
+                    raise ValueError('Chaque cours doit avoir un nom non vide.')
+                due = obj.get('due_date') or None
+                if due:
+                    datetime.date.fromisoformat(due)
+                if obj.get('priority', 'Normale') not in ('Basse', 'Normale', 'Haute'):
+                    raise ValueError('Priorité invalide.')
+                if obj.get('done', 0) not in (0, 1):
+                    raise ValueError('Statut de cours invalide.')
+                for field in ('teacher', 'description'):
+                    if obj.get(field) is not None and not isinstance(obj[field], str):
+                        raise ValueError('Description ou professeur invalide.')
+                resources = []
+                for resource in obj.get('resources', []):
+                    for field in ('path', 'note', 'filename'):
+                        if resource.get(field) is not None and not isinstance(resource[field], str):
+                            raise ValueError('Métadonnées de pièce jointe invalides.')
+                    encoded = resource.get('data_base64')
+                    blob = base64.b64decode(encoded, validate=True) if encoded is not None else None
+                    if blob is not None:
+                        # Verify the gzip stream with a bound on expanded size.
+                        import io
+                        with gzip.GzipFile(fileobj=io.BytesIO(blob)) as attachment:
+                            if len(attachment.read(50_000_001)) > 50_000_000:
+                                raise ValueError('Une pièce jointe dépasse 50 Mo décompressés.')
+                    resources.append((resource.get('path'), resource.get('note'), resource.get('filename'), blob))
+                documents = []
+                for document in obj.get('documents', []):
+                    title = document['title']
+                    if not isinstance(title, str) or not 1 <= len(title.strip()) <= 200:
+                        raise ValueError('Titre de document invalide.')
+                    documents.append((title.strip(), json.dumps(normalize_document(document['content']), ensure_ascii=False)))
+                prepared.append((obj, due, resources, documents))
+            with self.conn:
+                for obj, due, resources, documents in prepared:
+                    cursor = self.conn.execute('INSERT INTO courses(name,teacher,description,due_date,done,priority) VALUES(?,?,?,?,?,?)',
+                                               (obj['name'].strip(), obj.get('teacher'), obj.get('description'), due, obj.get('done', 0), obj.get('priority', 'Normale')))
+                    cid = cursor.lastrowid
+                    self.conn.executemany('INSERT INTO resources(course_id,path,note,filename,data) VALUES(?,?,?,?,?)', [(cid, *r) for r in resources])
+                    timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')
+                    self.conn.executemany('INSERT INTO documents(course_id,title,content,updated_at) VALUES(?,?,?,?)', [(cid, title, content, timestamp) for title, content in documents])
+            self.load_courses()
+            messagebox.showinfo('Import terminé', f'{len(prepared)} cours ajoutés avec leurs documents et fichiers.')
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, sqlite3.Error, EOFError, zlib.error) as error:
+            messagebox.showerror('Import impossible', str(error))
 
     def backup_database(self):
         path = filedialog.asksaveasfilename(title='Sauvegarde complète (cours et fichiers)', defaultextension='.db', initialfile=f'cours-{datetime.date.today()}.db', filetypes=[('Base SQLite', '*.db')])
@@ -910,6 +795,9 @@ class CourseManagerApp(tk.Tk):
             messagebox.showerror('Sauvegarde impossible', str(error))
 
     def close_app(self):
+        for editor in self.document_editors:
+            if editor.winfo_exists() and not editor.request_close():
+                return
         self.conn.close()
         self.destroy()
 
@@ -935,8 +823,27 @@ class CourseManagerApp(tk.Tk):
         except Exception:
             pass
 
+    def schedule_column_resize(self):
+        if self._resize_job is not None:
+            self.after_cancel(self._resize_job)
+        self._resize_job = self.after(80, self.finish_column_resize)
+
+    def finish_column_resize(self):
+        self._resize_job = None
+        self.adjust_columns()
+
     def on_root_resize(self, event):
-        self.after(50, self.adjust_columns)
+        if event.widget is self:
+            self.schedule_column_resize()
+
+    def destroy(self):
+        if getattr(self, '_update_job', None) is not None:
+            self.after_cancel(self._update_job)
+            self._update_job = None
+        if self._resize_job is not None:
+            self.after_cancel(self._resize_job)
+            self._resize_job = None
+        super().destroy()
 
 def simple_input(root, prompt):
     dlg = tk.Toplevel(root)

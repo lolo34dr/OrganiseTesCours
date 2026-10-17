@@ -1,5 +1,4 @@
 {
-  "version": "6.0",
-  "changelog": "- Fix bug d'affichage\n- Thème bleu ajouté",
-  "download_url": "https://raw.githubusercontent.com/lolo34dr/OrganiseTesCours/main/main.py"
+  "version": "7.0",
+  "changelog": "Éditeur de documents, import/export DOCX simple, sauvegardes complètes et imports vérifiés. Mise à jour : fermez l’application puis exécutez git pull origin main dans le dossier du projet."
 }
