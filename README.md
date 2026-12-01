@@ -1,5 +1,11 @@
 # OrganiseTesCours 7
 
+![Coding Time: not tracked · Lines of Code: 1629 · Lines of Comments: 76 · Repo Size: 170 KiB · Views: GitHub Traffic · Release Downloads: no assets](repo-metrics.svg)
+
+[GitHub Traffic](https://github.com/lolo34dr/OrganiseTesCours/graphs/traffic) · [Update workflow](https://github.com/lolo34dr/OrganiseTesCours/actions/workflows/update-version.yml)
+
+<sub>Snapshot: 2026-12-01 · Source lines counted with cloc, excluding common dependency and build directories. Downloads count GitHub release assets.</sub>
+
 Une application de bureau en français pour organiser ses cours, ses documents et ses révisions. Python 3 avec Tkinter et SQLite suffit ; aucun paquet pip n'est obligatoire.
 
 ## Organiser les cours
