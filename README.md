@@ -4,8 +4,6 @@
 
 [Update workflow](https://github.com/lolo34dr/OrganiseTesCours/actions/workflows/update-version.yml)
 
-<sub>Snapshot: 2026-12-01 · Source lines counted with cloc, excluding common dependency and build directories. Downloads count GitHub release assets.</sub>
-
 Une application de bureau en français pour organiser ses cours, ses documents et ses révisions. Python 3 avec Tkinter et SQLite suffit ; aucun paquet pip n'est obligatoire.
 
 ## Organiser les cours
